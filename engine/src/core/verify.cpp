@@ -1414,6 +1414,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             R_anchor_ = b.take<float>(T * HC * N);
             R_mprev_ = b.take<float>(T * HC * N);
             R_m0_ = b.take<float>(T * HC * N);
+            if (strata::kernels::loop_adapter().adaptive) {
+                R_m1_ = b.take<float>(T * HC * N);
+                d_done1_ = b.take<float>(T);
+                d_done2_ = b.take<float>(T);
+            }
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
             cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
@@ -2015,6 +2020,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
     const bool cyc = cyclic() && !bypass_loaded_ && !batch_rec_;
     const strata::kernels::LoopVisit* cvis = cyc ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
+    // adaptive per-token exit: only on the single-stage full-model path (the select needs every pass's exit on this device)
+    const bool loop_adaptive_on = loop_on && loop_adapter().adaptive && loop_adapter().num_passes >= 3 && !cyc && lb_ == 0 && le_ == g.n_layers;
+    if (loop_on && loop_adapter().adaptive && !loop_adaptive_on) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "verify: --loop-adaptive needs T>=3 on a single stage; running fixed passes instead\n");
+        }
+    }
     if (cyc ? !cvis->embed : lb_ > 0) {
         const float* hin = (cyc ? cyc_hand_in_ : hand_in_) + (size_t) hrow0 * HB;   // the group's rows: [R][bo][inj] contiguous
 #else
@@ -3969,7 +3983,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
         // after it, as the prompt path does. Always captured when loop_on so per-token thinking gating and per-request
         // loop_cd_omega changes work without recapturing CUDA graphs (omega == 0.0f is an immediate bit-exact no-op).
-        const bool cd_here = loop_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
+        const bool cd_here = loop_on && !loop_adaptive_on && stp.save_mprev_after && pass == loop_adapter().num_passes - 1;
         const bool tap_here = tap_on_ && !tap_block_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0 &&
                               loop_tap_pass(stp, loop_adapter(), bypass_loaded_);
         auto tap_materialized = [&] {   // the mean of the streams of rows already written (no pending FFN write)
@@ -3992,11 +4006,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (pass == 0) {
                     cudaMemcpyAsync(R_m0_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                     cudaMemcpyDeviceToDevice, cs);
+                    if (loop_adaptive_on)
+                        loop_syndrome_done(R_m0_ + (size_t) tb * HC * N, d_done1_ + tb, n, (int) N, (int) HC,
+                                           loop_adapter().tau_p1, cs);
                 }
                 if (cd_here)
                     loop_cd_hidden_per_tok(Rt(tb), R_m0_ + (size_t) tb * HC * N, Rt(tb), cd_omega_ + tb, n, cs);
                 cudaMemcpyAsync(R_mprev_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs);
+                if (loop_adaptive_on && pass == 1) {
+                    cudaMemcpyAsync(R_m1_ + (size_t) tb * HC * N, Rt(tb), (size_t) n * HC * N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                    loop_syndrome_done(Rt(tb), d_done2_ + tb, n, (int) N, (int) HC, loop_adapter().tau_p2, cs);
+                }
             }
             if (cd_here && tap_here) tap_materialized();
         };
@@ -4031,6 +4053,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (cvec().covers(l)) cvec_apply(Rt(tb), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
 #ifdef STRATA_WITH_LOOP
                 if (loop_on && stp.materialize_after) loop_after();
+                if (loop_adaptive_on)
+                    loop_adaptive_select(R_m0_ + (size_t) tb * HC * N, R_m1_ + (size_t) tb * HC * N, Rt(tb),
+                                         d_done1_ + tb, d_done2_ + tb, Rt(tb), n, (int) (HC * N), cs);
 #endif
             }
 #ifdef STRATA_WITH_LOOP

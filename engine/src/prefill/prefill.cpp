@@ -1639,6 +1639,7 @@ struct Prefill::Impl {
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
 #ifdef STRATA_WITH_LOOP
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
+    float *R_m1 = nullptr, *d_done1 = nullptr, *d_done2 = nullptr;    // adaptive exit: pass-1 exit + per-token done masks
     float *cd_omega = nullptr;                                         // Looped adapter per-token LoopCD omega [T]
 #endif
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
@@ -3010,6 +3011,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.R_mprev = o.take<float>(T * D, ok);
         m.R_m0 = o.take<float>(T * D, ok);
         m.cd_omega = o.take<float>(T, ok);
+        if (strata::kernels::loop_adapter().adaptive) {
+            m.R_m1 = o.take<float>(T * D, ok);
+            m.d_done1 = o.take<float>(T, ok);
+            m.d_done2 = o.take<float>(T, ok);
+        }
     } else {
         m.R_anchor = m.R_mprev = m.R_m0 = m.cd_omega = nullptr;
     }
@@ -4686,6 +4692,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
     const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
+    // adaptive per-token exit: only the plain single-stage path (the select needs every pass's exit on this device)
+    const bool adaptive_pf = loop_on && la_pf.adaptive && la_pf.num_passes >= 3 && cyc_vis_ == nullptr &&
+                             hand_in_ == nullptr && next_ == nullptr;
+    if (loop_on && la_pf.adaptive && !adaptive_pf) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            std::fprintf(stderr, "prefill: --loop-adaptive needs T>=3 on a single stage; running fixed passes instead\n");
+        }
+    }
     const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
     std::vector<float> cd_omega_host;
     if (eff_cd_omega != 0.0f && cyc_cd_omega_ == nullptr) {
@@ -8743,13 +8759,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
                     }
                     if (stp.save_mprev_after) {
-                        if (pass == 0 && eff_cd_omega != 0.0f) {
+                        if (pass == 0 && (eff_cd_omega != 0.0f || adaptive_pf)) {
                             cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                            if (adaptive_pf)
+                                strata::kernels::loop_syndrome_done(m.R_m0, m.d_done1, (int) T, (int) N, (int) HC,
+                                                                     la_pf.tau_p1, m.cs);
                         }
-                        if (pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
+                        if (!adaptive_pf && pass == la_pf.num_passes - 1 && eff_cd_omega != 0.0f) {
                             strata::kernels::loop_cd_hidden_per_tok(m.R, m.R_m0, m.R, m.cd_omega, (int) T, m.cs);
                         }
                         cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                        if (adaptive_pf && pass == 1) {
+                            cudaMemcpyAsync(m.R_m1, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
+                            strata::kernels::loop_syndrome_done(m.R, m.d_done2, (int) T, (int) N, (int) HC,
+                                                                la_pf.tau_p2, m.cs);
+                        }
+                        if (adaptive_pf && pass == la_pf.num_passes - 1) {
+                            strata::kernels::loop_adaptive_select(m.R_m0, m.R_m1, m.R, m.d_done1, m.d_done2, m.R,
+                                                                  (int) T, (int) D, m.cs);
+                        }
                     }
                 }
 #endif

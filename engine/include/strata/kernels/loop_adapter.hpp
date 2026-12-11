@@ -72,6 +72,9 @@ struct LoopAdapter {
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
+    bool adaptive = false;         ///< per-token HC-syndrome early exit (rapid-mlx), T>=3 only; set after load via loop_adapter_set_adaptive
+    float tau_p1 = 2.536153f;      ///< syndrome threshold after pass 0 (done = syndrome <= tau)
+    float tau_p2 = 2.607781f;      ///< syndrome threshold after pass 1
     bool cd_thinking = false;      ///< --loop-cd-thinking: gate LoopCD-Hidden to active <think>...</think> spans
     int32_t think_start_id = 248068; ///< <think> special token ID (default: Qwen3.8-Flash-Next)
     int32_t think_end_id = 248069;   ///< </think> special token ID (default: Qwen3.8-Flash-Next)
@@ -131,6 +134,10 @@ void loop_adapter_set_coda(const std::string& sel);
 /// `flag[t] > 0.5 ? cd_omega[layer - core_end] : 1` (flag = the after-</think> per-token vector, device, [n_tok]).
 void loop_lora_add_gated(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
                          int n_tok, void* stream, const float* flag);
+
+/// Per-token HC-syndrome adaptive early exit (rapid-mlx): after --loop-adapter has loaded, call to enable
+/// (`adaptive`) with the two syndrome thresholds. Applies to the published adapter state; T>=3 only.
+void loop_adapter_set_adaptive(bool adaptive, float tau_p1, float tau_p2);
 
 /// Replicate the loaded loop adapter onto the current CUDA device (for `--layer-split` multi-GPU stages).
 /// No-op if unloaded or already present on the current device.
@@ -192,7 +199,8 @@ inline bool loop_cd_fill_omega(const Token* tokens, int64_t n, float omega, bool
 /// Returns 0 when no loop adapter is loaded, 1 for stock T=1 single-pass bypass (invariant to LoopCD settings),
 /// and a non-zero hash >= 2 encoding `(active_passes, cd_omega, cd_thinking, think_ids)` for looped T >= 2 requests.
 inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool cd_thinking,
-                                   int32_t think_start_id, int32_t think_end_id) {
+                                   int32_t think_start_id, int32_t think_end_id, bool adaptive = false,
+                                   float tau_p1 = 0.0f, float tau_p2 = 0.0f) {
     if (!loaded) return 0;
     if (active_passes <= 1) return 1;
     uint32_t obits = 0;
@@ -212,12 +220,21 @@ inline uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omeg
         mix((uint64_t) (uint32_t) think_start_id);
         mix((uint64_t) (uint32_t) think_end_id);
     }
+    if (adaptive && active_passes >= 3) {
+        uint32_t t1 = 0, t2 = 0;
+        std::memcpy(&t1, &tau_p1, sizeof t1);
+        std::memcpy(&t2, &tau_p2, sizeof t2);
+        mix(0xad19ull);
+        mix((uint64_t) t1);
+        mix((uint64_t) t2);
+    }
     return h < 2 ? h + 2 : h;
 }
 
 inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking) {
     const LoopAdapter& la = loop_adapter();
-    return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id);
+    return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id,
+                              la.adaptive, la.tau_p1, la.tau_p2);
 }
 
 /// Number of extra GDN / QSA state slots needed for `[layer_lo, layer_hi)` when loop adapter is loaded.
@@ -294,5 +311,13 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 /// Reads `omega_per_tok[t]` from device memory; tokens with `omega == 0.0f` leave `R_out` bit-identical to `m_cur`.
 void loop_cd_hidden_per_tok(const float* m_cur, const float* m_ref, float* R_out, const float* omega_per_tok,
                             int n_tok, void* stream);
+
+/// HC unit-residual syndrome per token: s = hc - ||sum_c u_c||^2 / hc with u_c = stream_c / (||stream_c|| + 1e-8).
+/// Writes done[t] = (s <= tau) ? 1 : 0 for R rows [n_tok, hc * n_embd] (FP32, device).
+void loop_syndrome_done(const float* R, float* done, int n_tok, int n_embd, int hc, float tau, void* stream);
+
+/// Per-token exit select over [n_tok, hc_dim] rows: out = done1 ? p0 : (done2 ? p1 : p2). `out` may alias `p2`.
+void loop_adaptive_select(const float* p0, const float* p1, const float* p2, const float* done1, const float* done2,
+                          float* out, int n_tok, int hc_dim, void* stream);
 
 }  // namespace strata::kernels

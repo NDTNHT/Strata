@@ -1257,6 +1257,9 @@ struct Options {
     bool loop_cd_thinking = false;         ///< --loop-cd-thinking (gate LoopCD-Hidden to active <think>...</think> spans)
     int32_t loop_cd_think_start = 248068;  ///< --loop-cd-think-ids START END (<think>, default Qwen3.8-Flash-Next)
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
+    bool loop_adaptive = false;            ///< --loop-adaptive (per-token HC-syndrome early exit, rapid-mlx; T>=3)
+    float loop_tau_p1 = 2.536153f;         ///< --loop-tau-p1 F (syndrome threshold after pass 0)
+    float loop_tau_p2 = 2.607781f;         ///< --loop-tau-p2 F (syndrome threshold after pass 1)
 #endif
 };
 
@@ -1448,6 +1451,9 @@ void usage() {
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --loop-cd-thinking   opt-in: gate LoopCD-Hidden to active <think>...</think> spans only\n"
                  "  --loop-cd-think-ids START END  <think> and </think> token IDs (default 248068 248069; implies --loop-cd-thinking)\n"
+                 "  --loop-adaptive      per-token HC-syndrome early exit over the passes (needs T>=3; disables LoopCD)\n"
+                 "  --loop-tau-p1 F      syndrome threshold after pass 0 (default 2.536153)\n"
+                 "  --loop-tau-p2 F      syndrome threshold after pass 1 (default 2.607781)\n"
 #endif
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -4064,6 +4070,13 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         bool parsed = true;
+#ifdef STRATA_WITH_LOOP
+        // handled ahead of the big else-if chain below (MSVC C1061 nesting limit in this function)
+        if (a == "--loop-adaptive") { o.loop_adaptive = true; continue; }
+        if (a == "--no-loop-adaptive") { o.loop_adaptive = false; continue; }
+        if (a == "--loop-tau-p1") { o.loop_tau_p1 = std::strtof(next("--loop-tau-p1"), nullptr); continue; }
+        if (a == "--loop-tau-p2") { o.loop_tau_p2 = std::strtof(next("--loop-tau-p2"), nullptr); continue; }
+#endif
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
@@ -6336,6 +6349,9 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
                      o.loop_adapter.c_str());
+        strata::kernels::loop_adapter_set_adaptive(o.loop_adaptive, o.loop_tau_p1, o.loop_tau_p2);
+        if (o.loop_adaptive && passes < 3)
+            std::fprintf(stderr, "strata generate: --loop-adaptive needs --loop-passes >= 3; running fixed passes\n");
     }
 #endif
     const int64_t mtp_drafter_mib =
