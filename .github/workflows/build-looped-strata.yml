@@ -1,0 +1,48 @@
+name: build-looped-strata-q4lite
+
+# Compile check for the q4_lite geometry (the only build that compiles the loop adapter).
+# Upstream's backends.yml builds the default flash_next geometry, which never compiles loop_adapter.cu.
+
+on:
+  push:
+    branches: [loop-rapid]
+    paths:
+      - .github/workflows/build-looped-strata.yml
+      - engine/CMakeLists.txt
+      - engine/CMakePresets.json
+      - engine/cmake/**
+      - engine/src/**
+      - engine/include/**
+      - engine/third_party/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: looped-strata-q4lite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cuda-q4lite:
+    name: CUDA 12.9 / q4_lite / sm_89
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build
+          cmake --version | head -1
+          nvcc --version | tail -2
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure (q4_lite, CUDA sm_89)
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite \
+            -DCMAKE_CUDA_ARCHITECTURES=89-real -DSTRATA_BUILD_TESTS=OFF
+      - name: Build strata
+        run: cmake --build build --target strata -j "$(nproc)"
